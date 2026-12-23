@@ -1,13 +1,16 @@
 /// A refined type's law as clauses its signature carries (blood.SigLaw), so callers prove a value
 /// against it without reading its body. A clause is a range when it compares `self` with an
-/// integer literal or folded unsigned constant over an unsigned base (including `!= 0` and
-/// `!= max`); any other clause (a call, `||`, `!`) is Unread, and a value entering a type with
-/// one needs `T(x)`, which checks it when it runs.
+/// integer literal over an integer base, or a folded constant over an unsigned base (including
+/// `!= 0` and `!= max`). Signed literals use an ordered unsigned rank. Any other clause is
+/// Unread, and a value entering a type with one needs `T(x)`, which checks it when it runs.
 namespace blood.check;
 
 /// The values a law allows: `lo <= self && self <= hi`, both inclusive.
 @derive(Copy, Eq)
 pub struct IntSpan { pub lo: u64, pub hi: u64 }
+
+@derive(Copy)
+priv enum LawBase { Unsigned { max: u64 }, Signed { bits: u8 } }
 
 /// The largest value of an unsigned integer `bits` wide.
 pub fn law_word_max(bits: u8) -> u64 { blood.prove.unsigned_max(bits) }
@@ -16,17 +19,50 @@ pub fn law_word_max(bits: u8) -> u64 { blood.prove.unsigned_max(bits) }
 /// constants from `deps`. `max` is the unsigned base's largest value, None for any other base,
 /// whose clauses are all Unread. `self` is the predicate's one local, `v0`
 /// (blood.resolve.item_more_alias).
-pub fn law_clauses(d: blood.Def, deps: blood.Sigs, rule: std.meta.Expr, max: Option<u64>) -> blood.SigLaw {
+pub fn law_clauses(
+    d: blood.Def,
+    deps: blood.Sigs,
+    rule: std.meta.Expr,
+    max: Option<u64>,
+) -> blood.SigLaw {
+    let base = match max {
+        .Some(value) => Option<LawBase>.Some(.Unsigned { max: value })
+        .None => Option<LawBase>.None
+    }
+    law_clauses_with(d, deps, rule, base)
+}
+
+pub fn law_signed_clauses(
+    d: blood.Def,
+    deps: blood.Sigs,
+    rule: std.meta.Expr,
+    bits: u8,
+) -> blood.SigLaw {
+    law_clauses_with(d, deps, rule, .Some(.Signed { bits }))
+}
+
+priv fn law_clauses_with(
+    d: blood.Def,
+    deps: blood.Sigs,
+    rule: std.meta.Expr,
+    base: Option<LawBase>,
+) -> blood.SigLaw {
     let out = blood.SigLaw { clauses: [] }
-    law_clauses_into(d, deps, rule, max, mut out)
+    law_clauses_into(d, deps, rule, base, mut out)
     out
 }
 
 /// Walks the top-level `&&` tree with an explicit stack, stopping with one trailing Unread past
 /// `d.exprs.len()` visits so any cycle or shared DAG terminates.
-pub fn law_clauses_into(d: blood.Def, deps: blood.Sigs, rule: std.meta.Expr, max: Option<u64>, mut out: blood.SigLaw) {
+priv fn law_clauses_into(
+    d: blood.Def,
+    deps: blood.Sigs,
+    rule: std.meta.Expr,
+    base: Option<LawBase>,
+    mut out: blood.SigLaw,
+) {
     let stack: Vec<std.meta.Expr> = [rule]
-    let visits: u64 = 0u64
+    let visits: u64 = 0
     while stack.len() > 0 {
         let cur = stack.pop() ?? break
         if cur.id < d.exprs.len() {
@@ -34,14 +70,20 @@ pub fn law_clauses_into(d: blood.Def, deps: blood.Sigs, rule: std.meta.Expr, max
                 out.clauses.push(blood.SigLawClause.Unread)
                 break
             }
-            visits += 1u64
-            if d.exprs[cur.id] is std.meta.ExprNode.Binary { op, lhs, rhs } && op is std.meta.BinOp.And {
+            visits += 1
+            if d.exprs[cur.id] is std.meta.ExprNode.Binary { op, lhs, rhs }
+                && op is std.meta.BinOp.And
+            {
                 stack.push(rhs)
                 stack.push(lhs)
                 continue
             }
         }
-        let span: Option<IntSpan> = if max is .Some(value) { law_bounds(d, deps, cur, value) } else { .None }
+        let span: Option<IntSpan> = if base is .Some(value) {
+            law_bounds_with(d, deps, cur, value)
+        } else {
+            .None
+        }
         out.clauses.push(match span {
             .Some(value) => blood.SigLawClause.InSpan { lo: value.lo, hi: value.hi }
             .None => blood.SigLawClause.Unread
@@ -52,12 +94,29 @@ pub fn law_clauses_into(d: blood.Def, deps: blood.Sigs, rule: std.meta.Expr, max
 /// The bounds one clause states exactly, within `0..=max`, or None when it says something else
 /// or allows nothing.
 pub fn law_bounds(d: blood.Def, deps: blood.Sigs, rule: std.meta.Expr, max: u64) -> Option<IntSpan> {
+    law_bounds_with(d, deps, rule, .Unsigned { max })
+}
+
+priv fn law_bounds_with(
+    d: blood.Def,
+    deps: blood.Sigs,
+    rule: std.meta.Expr,
+    base: LawBase,
+) -> Option<IntSpan> {
     if rule.id >= d.exprs.len() { return .None }
+    let max = match base { .Unsigned { max } => max, .Signed => std.u64.MAX }
     match d.exprs[rule.id] {
         std.meta.ExprNode.Binary { op, lhs, rhs } => {
-            if law_is_self(d, lhs) && law_bound_value(d, deps, rhs, max) is .Some(k) { law_compare(op, k, max) }
-            else if law_is_self(d, rhs) && law_bound_value(d, deps, lhs, max) is .Some(k) && law_flip(op) is .Some(flipped) { law_compare(flipped, k, max) }
-            else { .None }
+            if law_is_self(d, lhs) && law_bound_value(d, deps, rhs, base) is .Some(k) {
+                law_compare(op, k, max)
+            } else if law_is_self(d, rhs)
+                && law_bound_value(d, deps, lhs, base) is .Some(k)
+                && law_flip(op) is .Some(flipped)
+            {
+                law_compare(flipped, k, max)
+            } else {
+                .None
+            }
         }
         _ => .None
     }
@@ -132,7 +191,16 @@ pub fn law_const_bits(deps: blood.Sigs, slot: u16, max: u64) -> Option<u64> {
     }
 }
 
-priv fn law_bound_value(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, max: u64) -> Option<u64> {
+priv fn law_bound_value(
+    d: blood.Def,
+    deps: blood.Sigs,
+    e: std.meta.Expr,
+    base: LawBase,
+) -> Option<u64> {
+    let max = match base {
+        .Unsigned { max } => max
+        .Signed { bits } => return law_signed_literal(d, e, bits)
+    }
     if law_literal(d, e) is .Some(value) { return .Some(value) }
     if e.id >= d.exprs.len() { return .None }
     let std.meta.ExprNode.Def { target, type_args } = d.exprs[e.id] else { return .None }
@@ -144,6 +212,56 @@ priv fn law_bound_value(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, max: u
 
 pub fn law_is_self(d: blood.Def, e: std.meta.Expr) -> bool {
     e.id < d.exprs.len() && d.exprs[e.id] is std.meta.ExprNode.Local { name } && name == blood.codec.expr_local_name(0)
+}
+
+/// The ordered rank of a signed literal: zero for the i64 minimum, and monotonically increasing
+/// through every value the requested width can hold. Values outside that width have no rank.
+priv fn law_signed_rank(high: i64, low: u64, bits: u8) -> Option<u64> {
+    if bits == 0 || bits > 64 { return .None }
+    if bits < 64 {
+        let edge = 1u64 << (bits.to_u64() - 1)
+        let fits = (high == 0 && low < edge) || (high == -1 && low >= ~(edge - 1))
+        if !fits { return .None }
+    }
+    let sign = 1u64 << 63
+    if high == 0 && low < sign { .Some(low + sign) }
+    else if high == -1 && low >= sign { .Some(low - sign) }
+    else { .None }
+}
+
+priv fn law_signed_scalar_rank(bits: u64, signed: bool, width: u8, want: u8) -> Option<u64> {
+    if width == 0 || width > 64 { return .None }
+    let negative = signed && (bits & (1u64 << (width.to_u64() - 1))) != 0
+    let low = if negative && width < 64 {
+        bits | ~((1u64 << width.to_u64()) - 1)
+    } else {
+        bits
+    }
+    law_signed_rank(if negative { -1 } else { 0 }, low, want)
+}
+
+/// The rank of a checked signed integer's bits, accepting either narrow or sign-extended bits.
+pub fn law_signed_bits_rank(bits: u64, width: u8) -> Option<u64> {
+    law_signed_scalar_rank(bits, true, width, width)
+}
+
+priv fn law_signed_lit(lit: std.meta.Literal, bits: u8) -> Option<u64> {
+    if lit is std.meta.Literal.Int { high, low } { return law_signed_rank(high, low, bits) }
+    let .Some((kind, value)) = lit_scalar(lit) else { return .None }
+    let blood.TyNode.Int { signed, bits: width } = sig_type_scalar(kind) else { return .None }
+    law_signed_scalar_rank(value, signed, width, bits)
+}
+
+priv fn law_signed_literal(d: blood.Def, e: std.meta.Expr, bits: u8) -> Option<u64> {
+    if e.id >= d.exprs.len() { return .None }
+    match d.exprs[e.id] {
+        .Int { value } | .LitI64 { value } => {
+            law_signed_rank(if value < 0 { -1 } else { 0 }, value.to_u64(), bits)
+        }
+        .Uint { value } | .LitU64 { value } => law_signed_rank(0, value, bits)
+        .Lit { lit } => law_signed_lit(lit, bits)
+        _ => .None
+    }
 }
 
 /// A nonnegative integer literal, bare or suffixed.

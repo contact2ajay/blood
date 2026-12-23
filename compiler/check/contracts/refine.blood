@@ -54,7 +54,29 @@ priv fn refine_domain_sig(env: Env, mut s: State, sig: blood.Sig, slot: blood.Sl
     Option.Some(import_inst(env, mut s, sig.types, slot, base, args_subst(args), at)?)
 }
 
+@derive(Copy)
+priv enum RefineIntDomain { Unsigned, SignedRank }
+
 pub fn refine_domain(env: Env, mut s: State, t: blood.TyId, at: blood.Site) -> RefineDomain fails { blood.Unsupported } {
+    refine_int_domain(env, mut s, t, .Unsigned, at)?
+}
+
+priv fn refine_signed_domain(
+    env: Env,
+    mut s: State,
+    t: blood.TyId,
+    at: blood.Site,
+) -> RefineDomain fails { blood.Unsupported } {
+    refine_int_domain(env, mut s, t, .SignedRank, at)?
+}
+
+priv fn refine_int_domain(
+    env: Env,
+    mut s: State,
+    t: blood.TyId,
+    domain: RefineIntDomain,
+    at: blood.Site,
+) -> RefineDomain fails { blood.Unsupported } {
     let cur = t
     let seen = false
     let span: Option<IntSpan> = Option.Some(IntSpan { lo: 0, hi: std.u64.MAX })
@@ -62,15 +84,26 @@ pub fn refine_domain(env: Env, mut s: State, t: blood.TyId, at: blood.Site) -> R
         if blood.Ordinal.index(cur) >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
         let blood.TyNode.Named { slot, args } = s.b.g.types.nodes[blood.Ordinal.index(cur)] else { break () }
         let sp = slot.clone(); let ap = args.clone()
-        let next = if sp.slots.len() == 0 { refine_domain_sig(env, mut s, env.own, sp, ap, mut seen, mut span, at)? }
-            else { refine_domain_sig(env, mut s, env.sigs.sig_view(row_of(env, sp, at)?), sp, ap, mut seen, mut span, at)? }
+        let sig: view blood.Sig = if sp.slots.len() == 0 {
+            env.own
+        } else {
+            env.sigs.sig_view(row_of(env, sp, at)?)
+        }
+        if domain is .SignedRank && law_of(sig) is .None { return RefineDomain.Open }
+        let next = refine_domain_sig(env, mut s, sig, sp, ap, mut seen, mut span, at)?
         match next { .Some(value) => cur = value, .None => break () }
     } else { fail missing(at, blood.Construct.Malformed) }
     if !seen { return RefineDomain.Open }
     if blood.Ordinal.index(cur) >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
-    let blood.TyNode.Int { signed: false, bits } = s.b.g.types.nodes[blood.Ordinal.index(cur)] else { return RefineDomain.Open }
+    let node = s.b.g.types.nodes[blood.Ordinal.index(cur)]
+    let bits = match (domain, node) {
+        (.Unsigned, blood.TyNode.Int { signed: false, bits }) => bits
+        (.SignedRank, blood.TyNode.Int { signed: true, bits }) => bits
+        _ => return RefineDomain.Open
+    }
+    let whole = if domain is .Unsigned { law_word_max(bits) } else { std.u64.MAX }
     match span {
-        .Some(value) => match law_meet(value, IntSpan { lo: 0, hi: law_word_max(bits) }) {
+        .Some(value) => match law_meet(value, IntSpan { lo: 0, hi: whole }) {
             .Some(clamped) => RefineDomain.Span { lo: clamped.lo, hi: clamped.hi }
             .None => RefineDomain.Empty
         }
@@ -333,8 +366,8 @@ priv fn refine_dead_target(
     .None
 }
 
-/// Direct unsigned literal value for `value` when its defining `Pure.Lit` op in the current body
-/// matches `temp` and `actual`, letting `range_prove` skip a full CFG snapshot for known literals.
+/// Direct literal rank for `value` when its defining `Pure.Lit` op in the current body matches
+/// `temp` and `actual`, letting `range_prove` skip a full CFG snapshot for known literals.
 priv fn refine_lit_bits(
     s: State,
     value: u32,
@@ -344,17 +377,22 @@ priv fn refine_lit_bits(
     if s.vals[value.to_u64()].body != s.cur { return .None }
     let .Lit { bits, op } = s.vals[value.to_u64()].info else { return .None }
     if blood.Ordinal.index(s.b.g.temp_ty(temp)) != blood.Ordinal.index(actual) { return .None }
-    let .Int { signed: false, bits: width } = s.b.g.types.nodes[blood.Ordinal.index(actual)] else {
+    let .Int { signed, bits: width } = s.b.g.types.nodes[blood.Ordinal.index(actual)] else {
         return .None
     }
-    if bits > law_word_max(width) { return .None }
+    let rank = if signed {
+        law_signed_bits_rank(bits, width) ?? return .None
+    } else {
+        if bits > law_word_max(width) { return .None }
+        bits
+    }
     let oi = blood.Ordinal.index(op)
     if oi >= s.b.g.ops.rows.len() { return .None }
     if s.b.g.ops.rows[oi] is .Pure { dst, scalar: .Lit { bits: op_bits }, .. }
         && dst == temp
         && op_bits == bits
     {
-        .Some(bits)
+        .Some(rank)
     } else {
         .None
     }
@@ -383,6 +421,25 @@ priv fn refine_check_span(
     }
 }
 
+priv fn refine_lit_prove(
+    env: Env,
+    mut s: State,
+    value: u32,
+    actual: blood.TyId,
+    expected: blood.TyId,
+    law: IntSpan,
+    origin: std.meta.Expr,
+) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
+    let .Some(temp) = v_value(env, mut s, value)? else { return .None }
+    let .Some(bits) = refine_lit_bits(s, value, actual, temp) else { return .None }
+    let span = IntSpan { lo: bits, hi: bits }
+    if refine_check_span(s.b.g.types, expected, span, law, site(origin))? {
+        .Some(v_temp(mut s, temp, expected, origin))
+    } else {
+        .None
+    }
+}
+
 /// `value`, a value of refined type `expected` whose base it already is, when the graph written
 /// so far proves its range inside the type's law: the same bits under the refined type. A range
 /// wholly outside the law is refused here.
@@ -390,15 +447,31 @@ pub fn range_prove(env: Env, mut s: State, value: u32, expected: blood.TyId, ori
     let at = site(origin)
     let actual = known_ty(mut s, value, at)?
     let .Some(law) = refine_range_law(env, mut s, actual, expected, at)? else { return .None }
-    let .Some(temp) = v_value(env, mut s, value)? else { return .None }
-    if refine_lit_bits(s, value, actual, temp) is .Some(bits) {
-        return if refine_check_span(s.b.g.types, expected, IntSpan { lo: bits, hi: bits }, law, at)? {
-            .Some(v_temp(mut s, temp, expected, origin))
-        } else {
-            .None
-        }
+    if refine_lit_prove(env, mut s, value, actual, expected, law, origin)? is .Some(proved) {
+        return .Some(proved)
     }
+    let .Some(temp) = v_value(env, mut s, value)? else { return .None }
     if state_refine_range(mut s, env, temp, expected, at)? { .Some(v_temp(mut s, temp, expected, origin)) } else { .None }
+}
+
+/// Prove a signed literal field default without enabling signed CFG proofs at ordinary reads.
+pub fn field_default_prove(
+    env: Env,
+    mut s: State,
+    value: u32,
+    expected: blood.TyId,
+    origin: std.meta.Expr,
+) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let root = refine_unwrap(env, mut s, expected, at)?
+    if !(s.b.g.types.nodes[blood.Ordinal.index(root)] is .Int { signed: true, .. }) {
+        return range_prove(env, mut s, value, expected, origin)?
+    }
+    let .Span { lo, hi } = refine_signed_domain(env, mut s, expected, at)? else { return .None }
+    let actual = known_ty(mut s, value, at)?
+    let have = refine_unwrap(env, mut s, actual, at)?
+    if !same(env, s.b.g.types, have, root, at)? { return .None }
+    refine_lit_prove(env, mut s, value, actual, expected, IntSpan { lo, hi }, origin)?
 }
 
 pub fn view_operand(mut s: State, value: u32, origin: std.meta.Expr) -> u32 {

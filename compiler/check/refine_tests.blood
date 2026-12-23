@@ -1761,3 +1761,77 @@ pub fn entry() -> u64 {
         assert check_k2_run([("rt.blood", COERCE_EQ_E2E_RT)], src, "mr.entry", 200000)? == want
     }
 }
+
+test "checker refinement proves signed field defaults and rejects invalid literals" {
+    for base in ["i8", "i16", "i32", "i64"] {
+        let head = "namespace t;\npub type Temp = $base where self >= -40 && self <= 60\n"
+        let valid = [
+            "20", "-10", "20$base", "-10$base",
+            "Temp(20)", "Temp(-10)", "Temp(20$base)", "Temp(-10$base)",
+        ]
+        for value in valid {
+            let decl = "${head}pub struct R { pub t: Temp = $value }"
+            let _ = seal_check_last(decl)?
+            let made = "$decl\npub fn make() -> $base { (R {}).t }"
+            assert pv_status(made) == "ok"
+            let enum_decl = "${head}pub enum E { V { pub t: Temp = $value } }"
+            let _ = seal_check_last(enum_decl)?
+        }
+        let invalid = [
+            "61", "-41", "61$base", "-41$base",
+            "Temp(61)", "Temp(-41)", "Temp(61$base)", "Temp(-41$base)",
+        ]
+        for value in invalid {
+            let decl = "${head}pub struct R { pub t: Temp = $value }"
+            assert try { let _ = seal_check_last(decl)?; false } catch {
+                blood.Rejected { diags } => diags.len() == 1
+                    && diags[0].code is blood.Code.ContractViolationStatic
+                    && diags[0].site is blood.Site.Expr { .. }
+                _ => ?
+            }
+        }
+        let opaque = "${head}pub type Even = $base where self % 2 == 0\npub struct R { pub t: Even = 2 }"
+        assert pv_status(opaque).starts_with("rej:type_mismatch")
+    }
+
+    let chain = """
+namespace t;
+pub type Base = i32 where self >= -40 && self <= 60
+pub type Middle = Base where self <= 50
+pub type Nested = Middle where self >= -30
+"""
+    for value in ["20", "-10", "20i32", "-10i32", "Nested(20)", "Nested(-10)"] {
+        let decl = "$chain\npub struct R { pub t: Nested = $value }"
+        let _ = seal_check_last(decl)?
+        assert pv_status("$decl\npub fn make() -> i32 { (R {}).t }") == "ok"
+    }
+    let mixed = """
+namespace t;
+pub type Even = i32 where self >= -40 && self % 2 == 0
+pub struct R { pub t: Even = -10 }
+"""
+    assert pv_status(mixed).starts_with("rej:type_mismatch")
+
+    for value in ["51", "-31", "Nested(51)", "Nested(-31)"] {
+        let decl = "$chain\npub struct R { pub t: Nested = $value }"
+        assert try { let _ = seal_check_last(decl)?; false } catch {
+            blood.Rejected { diags } => diags.len() == 1
+                && diags[0].code is blood.Code.ContractViolationStatic
+            _ => ?
+        }
+    }
+}
+
+test "checker refinement signed literal ranks preserve order width and bit extension" {
+    let sign = 1u64 << 63
+    assert law_signed_rank(-1, sign, 64) == .Some(0)
+    assert law_signed_rank(0, sign - 1, 64) == .Some(std.u64.MAX)
+    assert law_signed_rank(-1, std.u64.MAX, 64) == .Some(sign - 1)
+    assert law_signed_rank(0, 0, 64) == .Some(sign)
+    assert law_signed_rank(0, sign, 64) is .None
+    assert law_signed_rank(-1, std.u64.MAX - 127, 8) == .Some(sign - 128)
+    assert law_signed_rank(0, 127, 8) == .Some(sign + 127)
+    assert law_signed_rank(0, 128, 8) is .None
+    assert law_signed_bits_rank(0x80, 8) == law_signed_rank(-1, std.u64.MAX - 127, 8)
+    assert law_signed_bits_rank(std.u64.MAX - 127, 8) == .Some(sign - 128)
+}
