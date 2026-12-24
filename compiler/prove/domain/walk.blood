@@ -607,6 +607,10 @@ priv fn vb_walk_block(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
                 if st.pool.elem_collect { vb_elem_note_inst(types, f, cfg, mut st.pool, mut env, at, ii, inst) }
             }
         }
+        if inst.op is compiler.BirOp.Call { dst, callee, .. } && cfg.call_ranges.get_cloned(callee) is .Some(span)
+            && span is Span.Unsigned { bits, .. } && vb_ty_span(types, f.reg_types[dst.to_u64()]) is .Some(Span.Unsigned { bits: width, .. }) && bits == width {
+            vb_bind_span(types, f, mut st.pool, mut env, dst, .Some(span))
+        }
     }
     if at < st.pred_envs.len() && st.pred_uses[at] > 0 {
         let has_se = st.pool.slot_field_local.len() > 0 && env.slot_ep.len() > 0

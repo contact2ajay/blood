@@ -436,7 +436,9 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 let .Some(un) = unit_names.lookup(cu.id) else { continue }
                 if un != dn { continue }
                 let bf: Option<compiler.BirFunction> = try {
-                    Option<compiler.BirFunction>.Some(blood.link.decode_unit_body(cu.unit)?)
+                    let body = blood.link.decode_unit_body(cu.unit)?
+                    prof_call_ranges(prog, cu.unit, mut body)
+                    Option<compiler.BirFunction>.Some(move body)
                 } catch {
                     blood.Unsupported { .. } => Option<compiler.BirFunction>.None
                     std.Malformed { .. } => Option<compiler.BirFunction>.None
@@ -498,4 +500,36 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         ranked_checked,
     }
     render_prove_report(rep, total, limit_opt, fmt)
+}
+
+/// Resolve direct calls in the selected closure, keeping each body's local type IDs.
+priv fn prof_call_ranges(prog: blood.query.ClosedBundle, lu: blood.link.LinkUnit, mut f: compiler.BirFunction) {
+    if f.needs.len() != 0 || f.wired.len() != 0 { return () }
+    let targets = Set.new<u32>()
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is compiler.BirOp.Call { callee, .. } { let _ = targets.insert(callee) }
+        }
+    }
+    if targets.len() == 0 { return () }
+    let ranges = Map.new<u32, blood.prove.Span>()
+    let m = compiler.empty_module()
+    for i in 0..lu.refs.len() {
+        let .Some(h) = lu.refs[i] else { return () }
+        let .Some(row) = prog.unit_by_hash.lookup(h) else { return () }
+        let target = prog.units[row]
+        let blood.link.UnitId.Symbol { sym } = target.id else { return () }
+        m.refs.push(compiler.BirRef.Callee { sym })
+        if i == f.def.to_u64() || !targets.contains(i.to_u32()) { continue }
+        let body = try { blood.link.decode_unit_body(target.unit)? } catch {
+            blood.Unsupported { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        if blood.prove.unsigned_return_span(target.unit.unit.types, body) is .Some(span) {
+            ranges.insert(i.to_u32(), span)
+        }
+    }
+    if ranges.len() == 0 { return () }
+    m.types = lu.unit.types.clone()
+    blood.prove.infer_call_ranges(m, mut f, move ranges)
 }

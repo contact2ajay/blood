@@ -1,0 +1,59 @@
+/// Context-independent bounds for direct calls with a resolved body.
+namespace blood.prove;
+
+/// Restrict summaries to a single return with no calls, writes or potentially
+/// overflowing arithmetic. Reuse the loop analysis's bound on an SSA result.
+pub fn unsigned_return_span(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> Option<Span> {
+    if f.blocks.len() != 1 || f.fails is .Some || f.needs.len() != 0 || f.wired.len() != 0 { return .None }
+    let .Some(Span.Unsigned { bits, .. }) = vb_ty_span(types, f.return_type) else { return .None }
+    let compiler.BirTerminator.Return { value, .. } = f.blocks[0].term else { return .None }
+    for inst in f.blocks[0].insts {
+        match inst.op {
+            compiler.BirOp.Const { .. } | compiler.BirOp.Copy { .. } => ()
+            compiler.BirOp.LoadPlace { place, .. } if place.projections.len() == 0 => ()
+            compiler.BirOp.Binary { op: compiler.BirBinOp.IntRemNonZero | compiler.BirBinOp.BitAnd, .. } => ()
+            _ => return .None
+        }
+    }
+    let m = compiler.BirModule { types: types.clone(), ..compiler.empty_module() }
+    let om = own_memo(m)
+    let cfg = try { build_bir_cfg_structural(m, f, mut om, false, false)? } catch { BirFault { .. } => return .None }
+    let .Some(hi) = vb_accum_rhs_max(types, f, cfg, value) else { return .None }
+    if hi >= unsigned_max(bits) { return .None }
+    .Some(Span.Unsigned { bits, lo: 0, hi })
+}
+
+/// Revisit a closed caller after ordinary unit planning. Keep the original
+/// guards if either inference or replay lacks facts used by the first pass.
+pub fn infer_call_ranges(m: compiler.BirModule, mut f: compiler.BirFunction, move ranges: Map<u32, Span>) {
+    if ranges.len() == 0 { return () }
+    let om = own_memo(m)
+    let cfg = try { build_bir_cfg_structural(m, f, mut om, false, false)? } catch { BirFault { .. } => return () }
+    if !cfg.flags.has_infer_sites { return () }
+    cfg.call_ranges = move ranges
+    let upgraded = try { walk_bir_cfg(m.types, f, cfg, Mode.Infer)? } catch { ProofInvalid { .. } => return () }
+    let .Some(next) = move upgraded else { return () }
+    try { let _ = walk_bir_cfg(m.types, next, cfg, Mode.Check)? } catch { ProofInvalid { .. } => return () }
+    f = move next
+}
+
+priv fn attached_ranges(u: compiler.UnitInput, types: Vec<compiler.BirTypeNode>) -> Map<u32, Span> {
+    let ranges = Map.new<u32, Span>()
+    if u.services.len() != 0 || u.leaves.len() == 0 { return ranges }
+    let seen = Set.new<u32>()
+    let symbols = Set.new<str>()
+    for leaf in u.leaves {
+        let f = leaf.function
+        if !seen.insert(f.def) || !symbols.insert(leaf.sym.clone()) { return Map.new<u32, Span>() }
+        if f.def == u.function.def || leaf.sym == u.self_sym.fn_sym.raw { continue }
+        for c in u.callees {
+            if c.def != f.def || c.return_type != f.return_type || c.fails is .Some { continue }
+            if c.syms.fn_sym.raw != leaf.sym || c.params.len() != f.params.len() { continue }
+            if for i in 0..c.params.len() {
+                if c.params[i].ty != f.params[i].ty || c.params[i].convention != f.params[i].convention { break true }
+            } else { false } { continue }
+            if unsigned_return_span(types, f) is .Some(span) { ranges.insert(f.def, span) }
+        }
+    }
+    ranges
+}

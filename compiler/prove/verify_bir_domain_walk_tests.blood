@@ -3889,3 +3889,81 @@ test "C20 bool_sub_only_for merges stacked WithSub nodes without charging MAX_BO
     assert !facts_apply_bool_with(mut ft, pool.bools, merged, true, MAX_BOOL_DEPTH, mut pool.sc)
     assert ft.sub_rels.len() == 2 && ft.sub_rels[0] == sr2 && ft.sub_rels[1] == sr1
 }
+
+test "direct unsigned return bounds reach addition and indexing" {
+    let m = compiler.BirModule { types: vdw_types(), ..compiler.empty_module() }
+    m.refs.push(compiler.BirRef.Callee { sym: compiler.symbol_hash(compiler.public_symbol("bounded")) })
+    let leaf = vdw_fn([], [3, 3, 3], [vdw_blk(0, [
+        vdw_u64(0, 19), vdw_u64(1, 4),
+        vdw_inst(compiler.BirOp.Binary { dst: 2, operand_ty: 3, op: compiler.BirBinOp.IntRemNonZero, lhs: 0, rhs: 1 }),
+    ], compiler.BirTerminator.Return { value: 2, origin: .None })])
+    leaf.return_type = 3
+    let .Some(span) = unsigned_return_span(m.types, leaf) else { assert false; return () }
+    assert span is Span.Unsigned { bits: 64, lo: 0, hi: 3 }
+    let caller = vdw_fn([vdw_slot(0, 4)], [3, 3, 3, 2, 0], [vdw_blk(0, [
+        vdw_inst(compiler.BirOp.Call { dst: 0, callee: 0, args: [] }),
+        vdw_u64(1, 1),
+        vdw_inst(compiler.BirOp.Binary { dst: 2, operand_ty: 3, op: compiler.BirBinOp.IntAddChecked, lhs: 0, rhs: 1 }),
+        vdw_arr_load(3, 0, 0, compiler.Bounds.Checked), vdw_unit(4),
+    ], compiler.BirTerminator.Return { value: 4, origin: .None })])
+    caller.def = 1
+    for key in [0u32, 1u32] {
+        let ranges = Map.new<u32, Span>()
+        ranges.insert(key, span)
+        let f = caller.clone()
+        infer_call_ranges(m, mut f, move ranges)
+        assert (f.blocks[0].insts[2].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddNoWrap, .. }) == (key == 0)
+        assert vdw_proved_idx(f.blocks[0].insts[3]) == (key == 0)
+    }
+}
+
+test "unsigned return bounds reject signed, branching and non-leaf bodies" {
+    let types = vdw_types()
+    let ret = compiler.BirTerminator.Return { value: 0, origin: .None }
+    let f = vdw_fn([], [5], [vdw_blk(0, [vdw_i64(0, std.u64.MAX)], ret)])
+    f.return_type = 5
+    assert unsigned_return_span(types, f) is .None
+    f.return_type = 3
+    f.reg_types = [3, 3, 1]
+    f.blocks = [
+        vdw_blk(0, [vdw_inst(.Const { dst: 2, value: .Bool { value: false } })], .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None }),
+        vdw_blk(1, [vdw_u64(0, 1)], ret),
+        vdw_blk(2, [vdw_u64(1, std.u64.MAX)], .Return { value: 1, origin: .None }),
+    ]
+    assert unsigned_return_span(types, f) is .None
+    f.reg_types = [3, 3, 3]
+    for op in [
+        compiler.BirOp.StorePlace { place: vdw_place(0), src: 0 },
+        compiler.BirOp.Call { dst: 1, callee: 0, args: [] },
+        compiler.BirOp.Call { dst: 1, callee: 1, args: [] },
+        compiler.BirOp.CallFn { dst: 1, callee: 0, args: [] },
+        compiler.BirOp.Binary { dst: 1, operand_ty: 3, op: compiler.BirBinOp.IntAddChecked, lhs: 0, rhs: 2 },
+    ] {
+        f.blocks = [vdw_blk(0, [vdw_u64(0, 1), vdw_u64(2, std.u64.MAX), vdw_inst(op)], ret)]
+        assert unsigned_return_span(types, f) is .None
+    }
+}
+
+test "direct unit replays unsigned return bounds only with its matching leaf" {
+    let syms = compiler.symbol_fn_syms_labeled(compiler.symbol_hash(compiler.public_symbol("small")), .Infallible, .None)?
+    let leaf = vt_const_counted(vdw_fn([], [3], [vdw_blk(0, [vdw_u64(0, 7)], .Return { value: 0, origin: .None })]))
+    leaf.def = 1
+    leaf.return_type = 3
+    let caller = vt_const_counted(vdw_fn([], [3, 3, 3], [vdw_blk(0, [
+        vdw_inst(.Call { dst: 0, callee: 1, args: [] }), vdw_u64(1, 1),
+        vdw_inst(.Binary { dst: 2, operand_ty: 3, op: .IntAddChecked, lhs: 0, rhs: 1 }),
+    ], .Return { value: 2, origin: .None })]))
+    caller.return_type = 3
+    let unit = compiler.UnitInput {
+        target: "x86_64-unknown-linux-gnu", self_sym: compiler.symbol_fn_syms_labeled(compiler.symbol_hash(compiler.public_symbol("caller")), .Infallible, .None)?,
+        function: caller, steps: .Off, located: false, unchecked_bounds: false, recoverable_handles: false,
+        types: vdw_types(), structs: [], enums: [], runtime: [], services: [], consts: [], rt_decls: [],
+        leaves: [compiler.UnitLeaf { sym: compiler.unit_sym_text(syms.fn_sym), function: leaf }],
+        callees: [compiler.UnitCallee { def: 1, syms, params: [], return_type: 3, fails: .None, caller_site: false }],
+    }
+    let verified = verify_direct_unit(move unit)?.into_input()
+    assert verified.function.blocks[0].insts[2].op is compiler.BirOp.Binary { op: .IntAddNoWrap, .. }
+    check_direct_unit(verified)?
+    verified.leaves.clear()
+    assert try { check_direct_unit(verified)?; false } catch { BirFault { kind, .. } => kind is VerifyKind.Proof { site: .AddNoWrap } }
+}
