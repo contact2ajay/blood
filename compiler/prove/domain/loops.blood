@@ -253,6 +253,12 @@ priv fn vb_masked_src(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
     if depth > 4 || !cfg_single_def(cfg, reg) { return Option.None }
     let bi = cfg.def_block.get(reg.to_u64()).to_u64(); let ii = cfg.def_inst.get(reg.to_u64()).to_u64()
     match f.blocks[bi].insts[ii].op {
+        // Only the stored remainder is bounded. Its dividend still needs its own overflow proofs.
+        compiler.BirOp.Binary { op: compiler.BirBinOp.IntRemChecked | compiler.BirBinOp.IntRemNonZero, .. } =>
+            match (vb_ty_span(types, f.reg_types[reg.to_u64()]), vb_accum_rhs_max(types, f, cfg, reg)) {
+                (Option.Some { value: Span.Unsigned { bits, .. } }, Option.Some { value }) => Option.Some { value: LoopMask.Const { bits, value } }
+                _ => Option.None
+            }
         compiler.BirOp.Binary { op: compiler.BirBinOp.BitAnd, lhs, rhs, .. } => match vb_ty_span(types, f.reg_types[reg.to_u64()]) {
             Option.Some { value: Span.Unsigned { bits, .. } } =>
                 // Prefer direct invariant masks across both operands before falling back to

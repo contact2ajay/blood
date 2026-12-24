@@ -1726,6 +1726,10 @@ test "vb_set_reg_bool and vb_set_slot_bool allocate lazily on first Some and sta
 }
 
 priv fn vdt_mask_loop_case(types: Vec<compiler.BirTypeNode>, ty: u32, sc: compiler.BirScalar, init_v: u64, mask_v: u64, alt_mode: u8, mul_k: u64, init_op: compiler.BirBinOp) -> (compiler.BirFunction, bool) fails { ProofInvalid } {
+    vdt_bound_loop_case(types, ty, sc, init_v, mask_v, alt_mode, mul_k, init_op, .BitAnd)?
+}
+
+priv fn vdt_bound_loop_case(types: Vec<compiler.BirTypeNode>, ty: u32, sc: compiler.BirScalar, init_v: u64, mask_v: u64, alt_mode: u8, mul_k: u64, init_op: compiler.BirBinOp, bound_op: compiler.BirBinOp) -> (compiler.BirFunction, bool) fails { ProofInvalid } {
     let sl: Vec<compiler.BirSlot> = [vt_slot(0, ty)]
     let b0 = vt_blk(0, [
         vt_inst(compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Scalar { scalar: sc, bits: init_v } }),
@@ -1738,13 +1742,13 @@ priv fn vdt_mask_loop_case(types: Vec<compiler.BirTypeNode>, ty: u32, sc: compil
         vt_inst(compiler.BirOp.Const { dst: 4, value: compiler.BirLiteral.Scalar { scalar: sc, bits: 1 } }),
         vt_inst(compiler.BirOp.Binary { dst: 5, lhs: 3, rhs: 4, operand_ty: ty, op: compiler.BirBinOp.IntAddChecked }),
         vt_inst(compiler.BirOp.Const { dst: 6, value: compiler.BirLiteral.Scalar { scalar: sc, bits: mask_v } }),
-        vt_inst(compiler.BirOp.Binary { dst: 7, lhs: 5, rhs: 6, operand_ty: ty, op: compiler.BirBinOp.BitAnd }),
+        vt_inst(compiler.BirOp.Binary { dst: 7, lhs: 5, rhs: 6, operand_ty: ty, op: bound_op }),
         vt_inst(compiler.BirOp.StorePlace { place: vdt_place(0), src: 7 }),
     ]
     let rtypes: Vec<u32> = [ty, ty, ty, ty, ty, ty, ty, ty, 1, ty, ty, ty]
     let m2: u64 = if alt_mode == 1u8 { mask_v } else { mask_v + 1u64 }
     body.push(vt_inst(compiler.BirOp.Const { dst: 10, value: compiler.BirLiteral.Scalar { scalar: sc, bits: m2 } }))
-    body.push(vt_inst(compiler.BirOp.Binary { dst: 11, lhs: 5, rhs: 10, operand_ty: ty, op: compiler.BirBinOp.BitAnd }))
+    body.push(vt_inst(compiler.BirOp.Binary { dst: 11, lhs: 5, rhs: 10, operand_ty: ty, op: bound_op }))
     if alt_mode == 1u8 || alt_mode == 2u8 {
         body.push(vt_inst(compiler.BirOp.StorePlace { place: vdt_place(0), src: 11 }))
     } else if alt_mode == 3u8 {
@@ -1821,6 +1825,32 @@ test "LoopMask.Const proves in-loop constant-masked unsigned slots in Infer and 
     // Mode.Check rejects a fabricated IntMulNoWrap when init > mask.
     let (_, forged_ok) = vdt_mask_loop_case(types, 3, compiler.BirScalar.U64, 0x1_0000_0000u64, 0xffff_ffffu64, 0, 1664525, compiler.BirBinOp.IntMulNoWrap)?
     assert !forged_ok
+}
+
+test "unsigned remainder bounds a loop slot without assuming the dividend fits" {
+    let types = vdt_types()
+    types.push(compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.I8 })
+    let rem = compiler.BirBinOp.IntRemChecked
+    let mul = compiler.BirBinOp.IntMulChecked
+    // (x * 2 + 1) % 128 fits u8 exactly at the upper endpoint.
+    let (up, ok) = vdt_bound_loop_case(types, 2, .U8, 127, 128, 0, 2, mul, rem)?
+    assert ok
+    assert up.blocks[1].insts[2].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntMulNoWrap, .. }
+    assert up.blocks[1].insts[4].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddNoWrap, .. }
+    assert up.blocks[1].insts[6].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntRemNonZero, .. }
+    // Zero divisor, initial value outside the bound, overflowing product, or an unbounded store.
+    for (init, modulus, alt) in [(0u64, 0u64, 0u8), (128, 128, 0), (0, 129, 0), (0, 128, 3)] {
+        let (_, accepted) = vdt_bound_loop_case(types, 2, .U8, init, modulus, alt, 2, .IntMulNoWrap, rem)?
+        assert !accepted
+    }
+    // 85 * 3 fits, but adding one can overflow before the remainder.
+    let (sum, valid) = vdt_bound_loop_case(types, 2, .U8, 85, 86, 0, 3, mul, rem)?
+    assert valid && sum.blocks[1].insts[4].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddChecked, .. }
+    // Signed remainder can be negative. Exercise both signs of the divisor with initial -2.
+    for modulus in [7u64, 249u64] {
+        let (_, accepted) = vdt_bound_loop_case(types, 10, .I8, 254, modulus, 0, 2, .IntMulNoWrap, rem)?
+        assert !accepted
+    }
 }
 
 /// `q = num / (w * 4); if n <= q && a < n { let r = a * stride; let r2 = r + stride; let _ = r2 + stride }`
