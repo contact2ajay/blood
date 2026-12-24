@@ -57,3 +57,29 @@ priv fn attached_ranges(u: compiler.UnitInput, types: Vec<compiler.BirTypeNode>)
     }
     ranges
 }
+
+/// Same-shard definitions are emitted once, never as attached leaves. Collect
+/// their bounds before the emitter consumes the bodies in symbol order.
+pub struct ShardReturns {
+    priv by_symbol: Map<str, Span> = Map.new(),
+}
+
+pub fn empty_shard_returns() -> ShardReturns { ShardReturns {} }
+
+pub fn note_shard_return(mut shard: ShardReturns, sym: compiler.UnitSym, types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) {
+    if unsigned_return_span(types, f) is .Some(span) {
+        shard.by_symbol.insert(compiler.unit_sym_text(sym), span)
+    }
+}
+
+priv fn add_shard_returns(shard: ShardReturns, u: compiler.UnitInput, types: Vec<compiler.BirTypeNode>, mut bounds: Map<u32, Span>) {
+    if shard.by_symbol.len() == 0 || u.services.len() != 0 { return }
+    for c in u.callees {
+        if c.def == u.function.def || c.syms.fn_sym.raw == u.self_sym.fn_sym.raw || c.fails is .Some { continue }
+        if bounds.contains(c.def) { continue }
+        let .Some(span) = shard.by_symbol.get_cloned(c.syms.fn_sym.raw) else { continue }
+        if span is Span.Unsigned { bits, .. } && vb_ty_span(types, c.return_type) is .Some(Span.Unsigned { bits: width, .. }) && bits == width {
+            bounds.insert(c.def, span)
+        }
+    }
+}

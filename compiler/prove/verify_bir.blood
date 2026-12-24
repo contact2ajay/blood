@@ -324,7 +324,7 @@ priv fn check_direct_bodies_with(mut m: compiler.BirModule, f: compiler.BirFunct
 /// success, transferring ownership directly without packing or hashing the verified bodies. The
 /// type, field, field-range and variant tables move into the verifier's module instead of cloning
 /// and move back unchanged, index for index, before `uin` is wrapped.
-pub fn verify_direct_unit(move uin: compiler.UnitInput) -> VerifiedUnit fails { BirFault } {
+pub fn verify_direct_unit(move uin: compiler.UnitInput, shard: ShardReturns = empty_shard_returns()) -> VerifiedUnit fails { BirFault } {
     let ns = uin.structs.len(); let ne = uin.enums.len()
     if uin.types.len() == 0 && ns == 0 && ne == 0 {
         check_direct_unit(uin)?
@@ -345,6 +345,7 @@ pub fn verify_direct_unit(move uin: compiler.UnitInput) -> VerifiedUnit fails { 
     for i: u64 in 0..ns { std.mem.swap(mut m.structs[i].fields, mut fields[i]); std.mem.swap(mut m.structs[i].field_ranges, mut ranges[i]) }
     for i: u64 in 0..ne { std.mem.swap(mut m.enums[i].variants, mut variants[i]) }
     let bounds = attached_ranges(uin, m.types)
+    add_shard_returns(shard, uin, m.types, mut bounds)
     if bounds.len() > 0 {
         vb_module_types_ok(m, true)?
         infer_call_ranges(m, mut uin.function, bounds.clone())
