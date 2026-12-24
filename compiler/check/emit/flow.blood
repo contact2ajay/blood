@@ -460,6 +460,17 @@ pub fn CfgBuilder.open_cont(b: CfgBuilder, i: u64) -> Option<blood.cfg.BlockId> 
     .None
 }
 
+/// Where Open block `i` routes while a `match` arm is being checked before `pat_tree_rows` runs.
+pub fn CfgBuilder.open_dispatch(b: CfgBuilder, i: u64) -> Option<blood.cfg.BlockId> {
+    let id: blood.cfg.BlockId = blood.Ordinal.of(i)
+    let k = b.open_dispatches.len()
+    while k > 0 {
+        k -= 1
+        if b.open_dispatches[k].0 == id { return .Some(b.open_dispatches[k].1) }
+    }
+    .None
+}
+
 /// The successors of block `i` no terminator or continuation names: a block literal's stubs and
 /// a block formal's exit chains and loop step (op_successors), and for an Open gap or defer run
 /// entry its fill's other exits (open_side).
