@@ -3898,8 +3898,8 @@ test "direct unsigned return bounds reach addition and indexing" {
         vdw_inst(compiler.BirOp.Binary { dst: 2, operand_ty: 3, op: compiler.BirBinOp.IntRemNonZero, lhs: 0, rhs: 1 }),
     ], compiler.BirTerminator.Return { value: 2, origin: .None })])
     leaf.return_type = 3
-    let .Some(span) = unsigned_return_span(m.types, leaf) else { assert false; return () }
-    assert span is Span.Unsigned { bits: 64, lo: 0, hi: 3 }
+    let .Some(span) = unsigned_return(m.types, leaf) else { assert false; return () }
+    assert eval_return(span, []) is .Some(Span.Unsigned { bits: 64, lo: 0, hi: 3 })
     let caller = vdw_fn([vdw_slot(0, 4)], [3, 3, 3, 2, 0], [vdw_blk(0, [
         vdw_inst(compiler.BirOp.Call { dst: 0, callee: 0, args: [] }),
         vdw_u64(1, 1),
@@ -3908,8 +3908,8 @@ test "direct unsigned return bounds reach addition and indexing" {
     ], compiler.BirTerminator.Return { value: 4, origin: .None })])
     caller.def = 1
     for key in [0u32, 1u32] {
-        let ranges = Map.new<u32, Span>()
-        ranges.insert(key, span)
+        let ranges = Map.new<u32, UnsignedReturn>()
+        ranges.insert(key, span.clone())
         let f = caller.clone()
         infer_call_ranges(m, mut f, move ranges)
         assert (f.blocks[0].insts[2].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddNoWrap, .. }) == (key == 0)
@@ -3922,7 +3922,7 @@ test "unsigned return bounds reject signed, branching and non-leaf bodies" {
     let ret = compiler.BirTerminator.Return { value: 0, origin: .None }
     let f = vdw_fn([], [5], [vdw_blk(0, [vdw_i64(0, std.u64.MAX)], ret)])
     f.return_type = 5
-    assert unsigned_return_span(types, f) is .None
+    assert unsigned_return(types, f) is .None
     f.return_type = 3
     f.reg_types = [3, 3, 1]
     f.blocks = [
@@ -3930,7 +3930,7 @@ test "unsigned return bounds reject signed, branching and non-leaf bodies" {
         vdw_blk(1, [vdw_u64(0, 1)], ret),
         vdw_blk(2, [vdw_u64(1, std.u64.MAX)], .Return { value: 1, origin: .None }),
     ]
-    assert unsigned_return_span(types, f) is .None
+    assert unsigned_return(types, f) is .None
     f.reg_types = [3, 3, 3]
     for op in [
         compiler.BirOp.StorePlace { place: vdw_place(0), src: 0 },
@@ -3940,7 +3940,7 @@ test "unsigned return bounds reject signed, branching and non-leaf bodies" {
         compiler.BirOp.Binary { dst: 1, operand_ty: 3, op: compiler.BirBinOp.IntAddChecked, lhs: 0, rhs: 2 },
     ] {
         f.blocks = [vdw_blk(0, [vdw_u64(0, 1), vdw_u64(2, std.u64.MAX), vdw_inst(op)], ret)]
-        assert unsigned_return_span(types, f) is .None
+        if unsigned_return(types, f) is .Some(summary) { assert eval_return(summary, []) is .None }
     }
 }
 
@@ -3966,4 +3966,110 @@ test "direct unit replays unsigned return bounds only with its matching leaf" {
     check_direct_unit(verified)?
     verified.leaves.clear()
     assert try { check_direct_unit(verified)?; false } catch { BirFault { kind, .. } => kind is VerifyKind.Proof { site: .AddNoWrap } }
+}
+
+priv fn vdw_scale(op: compiler.BirBinOp, k: u64) -> compiler.BirFunction {
+    let slot = compiler.BirSlot { id: 0, name: "x", ty: 3, kind: .ParamValue }
+    let f = vdw_fn([slot], [3, 3, 3], [vdw_blk(0, [
+        vdw_inst(.LoadPlace { dst: 0, place: vdw_place(0) }),
+        vdw_u64(1, k),
+        vdw_inst(.Binary { dst: 2, operand_ty: 3, op, lhs: 0, rhs: 1 }),
+    ], .Return { value: 2, origin: .None })])
+    f.params = [compiler.BirParam { name: "x", slot: 0, ty: 3, convention: .Read }]
+    f.return_type = 3
+    f
+}
+
+priv fn vdw_range(lo: u64, hi: u64) -> Span { Span.Unsigned { bits: 64, lo, hi } }
+
+test "unsigned helpers check every intermediate before narrowing" {
+    let types = vdw_types()
+    let f = vdw_scale(.IntMulChecked, 2)
+    f.reg_types = [3, 3, 3, 3, 3, 3]
+    f.blocks[0].insts.push(vdw_u64(3, 1))
+    f.blocks[0].insts.push(vdw_inst(.Binary { dst: 4, operand_ty: 3, op: .IntAddChecked, lhs: 2, rhs: 3 }))
+    f.blocks[0].insts.push(vdw_inst(.Copy { dst: 5, src: 4 }))
+    f.blocks[0].term = .Return { value: 5, origin: .None }
+    let .Some(s) = unsigned_return(types, f) else { assert false; return }
+    assert eval_return(s, [vdw_range(2, 7)]) is .Some(Span.Unsigned { lo: 5, hi: 15, .. })
+    let half = std.u64.MAX / 2
+    assert eval_return(s, [vdw_range(0, half)]) is .Some(Span.Unsigned { lo: 1, hi: std.u64.MAX, .. })
+    assert eval_return(s, [vdw_range(0, half + 1)]) is .None
+    f.blocks[0].insts[3] = vdw_u64(3, 2)
+    f.blocks[0].insts[5] = vdw_inst(.Binary { dst: 5, operand_ty: 3, op: .BitAnd, lhs: 4, rhs: 3 })
+    let .Some(masked) = unsigned_return(types, f) else { assert false; return }
+    assert eval_return(masked, [vdw_range(0, half)]) is .None
+    assert eval_return(masked, [vdw_range(0, half - 1)]) is .Some(Span.Unsigned { hi: 2, .. })
+}
+
+test "unsigned helper parameter order, quotient, remainder and zero" {
+    let types = vdw_types()
+    let f = vdw_scale(.IntDivNonZero, 2)
+    f.slots.push(compiler.BirSlot { id: 1, name: "y", ty: 3, kind: .ParamValue })
+    f.params.insert(0, compiler.BirParam { name: "y", slot: 1, ty: 3, convention: .Read })?
+    f.blocks[0].insts[1] = vdw_inst(.LoadPlace { dst: 1, place: vdw_place(1) })
+    let .Some(s) = unsigned_return(types, f) else { assert false; return }
+    assert eval_return(s, [vdw_range(2, 4), vdw_range(12, 21)]) is .Some(Span.Unsigned { lo: 3, hi: 10, .. })
+    assert eval_return(s, [vdw_range(0, 4), vdw_range(12, 21)]) is .None
+    f.blocks[0].insts[2] = vdw_inst(.Binary { dst: 2, operand_ty: 3, op: .IntRemNonZero, lhs: 0, rhs: 1 })
+    let .Some(rem) = unsigned_return(types, f) else { assert false; return }
+    assert eval_return(rem, [vdw_range(1, 4), vdw_range(12, 21)]) is .Some(Span.Unsigned { lo: 0, hi: 3, .. })
+    assert eval_return(rem, [vdw_range(0, 0), vdw_range(12, 21)]) is .None
+    let .Some(zero) = unsigned_return(types, vdw_scale(.IntMulChecked, 0)) else { assert false; return }
+    assert eval_return(zero, [vdw_range(0, std.u64.MAX)]) is .Some(Span.Unsigned { hi: 0, .. })
+}
+
+test "unsigned helper rejects mismatched arguments, effects and wrapping operations" {
+    let types = vdw_types()
+    let f = vdw_scale(.IntAddChecked, 1)
+    let .Some(s) = unsigned_return(types, f) else { assert false; return }
+    assert eval_return(s, []) is .None
+    assert eval_return(s, [Span.Signed { bits: 64, lo: 0, hi: 1 }]) is .None
+    assert eval_return(s, [Span.Unsigned { bits: 8, lo: 0, hi: 1 }]) is .None
+    assert eval_return(s, [vdw_range(0, std.u64.MAX)]) is .None
+    assert eval_return(s, [vdw_range(0, 6)]) is .Some(Span.Unsigned { hi: 7, .. })
+    assert unsigned_return(types, vdw_scale(.IntAddWrap, 1)) is .None
+    assert unsigned_return(types, vdw_scale(.IntMulWrap, 2)) is .None
+    f.needs = [0]
+    assert unsigned_return(types, f) is .None
+    f.needs = []
+    f.params[0].convention = .Inout
+    assert unsigned_return(types, f) is .None
+    f.params[0].convention = .Read
+    f.reg_types[1] = 2
+    assert unsigned_return(types, f) is .None
+}
+
+test "same shard calls replay the matching body separately for each argument" {
+    let syms = compiler.symbol_fn_syms_labeled(compiler.symbol_hash(compiler.public_symbol("scale")), .Infallible, .None)?
+    let types = vdw_types()
+    let shard = empty_shard_returns()
+    note_shard_return(mut shard, syms.fn_sym, types, vdw_scale(.IntMulChecked, 2))
+    let caller = vt_const_counted(vdw_fn([], [3, 3, 3, 3, 3, 3, 3], [vdw_blk(0, [
+        vdw_u64(0, 5), vdw_u64(1, std.u64.MAX), vdw_u64(2, 1),
+        vdw_inst(.Call { dst: 3, callee: 1, args: [.ByValue { reg: 0, convention: .Read }] }),
+        vdw_inst(.Binary { dst: 4, operand_ty: 3, op: .IntAddChecked, lhs: 3, rhs: 2 }),
+        vdw_inst(.Call { dst: 5, callee: 1, args: [.ByValue { reg: 1, convention: .Read }] }),
+        vdw_inst(.Binary { dst: 6, operand_ty: 3, op: .IntAddChecked, lhs: 5, rhs: 2 }),
+    ], .Return { value: 6, origin: .None })]))
+    caller.return_type = 3
+    let unit = compiler.UnitInput {
+        target: "x86_64-unknown-linux-gnu", self_sym: compiler.symbol_fn_syms_labeled(compiler.symbol_hash(compiler.public_symbol("caller")), .Infallible, .None)?,
+        function: caller, steps: .Off, located: false, unchecked_bounds: false, recoverable_handles: false,
+        types, structs: [], enums: [], runtime: [], services: [], consts: [], rt_decls: [], leaves: [],
+        callees: [compiler.UnitCallee { def: 1, syms, params: [compiler.BirFnParam { ty: 3, convention: .Read }], return_type: 3, fails: .None, caller_site: false }],
+    }
+    let verified = verify_direct_unit(unit.clone(), shard)?.into_input()
+    assert verified.function.blocks[0].insts[4].op is compiler.BirOp.Binary { op: .IntAddNoWrap, .. }
+    assert verified.function.blocks[0].insts[6].op is compiler.BirOp.Binary { op: .IntAddChecked, .. }
+    assert try { check_direct_unit(verified)?; false } catch { BirFault { kind, .. } => kind is VerifyKind.Proof { site: .AddNoWrap } }
+    // An invalid pre-existing proof must fail even after discarding optional edits.
+    let forged = unit.clone()
+    forged.function.blocks[0].insts[6] = vdw_inst(.Binary { dst: 6, operand_ty: 3, op: .IntAddNoWrap, lhs: 5, rhs: 2 })
+    assert try { let _ = verify_direct_unit(move forged, shard)?; false } catch {
+        BirFault { kind, .. } => kind is VerifyKind.Proof { site: .AddNoWrap }
+    }
+    unit.callees[0].syms = compiler.symbol_fn_syms_labeled(compiler.symbol_hash(compiler.public_symbol("other")), .Infallible, .None)?
+    let other = verify_direct_unit(move unit, shard)?.into_input()
+    assert other.function.blocks[0].insts[4].op is compiler.BirOp.Binary { op: .IntAddChecked, .. }
 }

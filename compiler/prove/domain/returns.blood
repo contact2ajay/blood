@@ -1,50 +1,135 @@
-/// Context-independent bounds for direct calls with a resolved body.
+/// Replay a short unsigned expression in the caller's current environment.
 namespace blood.prove;
 
-/// Restrict summaries to a single return with no calls, writes or potentially
-/// overflowing arithmetic. Reuse the loop analysis's bound on an SSA result.
-pub fn unsigned_return_span(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> Option<Span> {
+@derive(Copy)
+priv enum ReturnOp {
+    Arg { index: u64 }
+    Const { value: u64 }
+    Copy { src: u32 }
+    Binary { op: compiler.BirBinOp, lhs: u32, rhs: u32 }
+}
+
+/// Register references are local to the helper. Only scalar widths, never
+/// type IDs, cross the boundary between separately planned units.
+pub struct UnsignedReturn {
+    priv bits: u8,
+    priv arity: u64,
+    priv regs: u64,
+    priv steps: Vec<(u32, ReturnOp)>,
+    priv result: u32,
+}
+
+pub fn unsigned_return(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> Option<UnsignedReturn> {
     if f.blocks.len() != 1 || f.fails is .Some || f.needs.len() != 0 || f.wired.len() != 0 { return .None }
     let .Some(Span.Unsigned { bits, .. }) = vb_ty_span(types, f.return_type) else { return .None }
     let compiler.BirTerminator.Return { value, .. } = f.blocks[0].term else { return .None }
+    // Bound per-call work, including scratch for sparse register numbering.
+    if f.reg_types.len() > 64 || f.blocks[0].insts.len() > 64 || f.params.len() > 64 { return .None }
+    for p in f.params {
+        if p.ty != f.return_type || !(p.convention is .Read) { return .None }
+    }
+    for ty in f.reg_types { if ty != f.return_type { return .None } }
+    let steps: Vec<(u32, ReturnOp)> = []
     for inst in f.blocks[0].insts {
         match inst.op {
-            compiler.BirOp.Const { .. } | compiler.BirOp.Copy { .. } => ()
-            compiler.BirOp.LoadPlace { place, .. } if place.projections.len() == 0 => ()
-            compiler.BirOp.Binary { op: compiler.BirBinOp.IntRemNonZero | compiler.BirBinOp.BitAnd, .. } => ()
+            compiler.BirOp.Const { dst, value: .Scalar { scalar, bits: k } } => {
+                if !vb_int_scalar_bits_fit(scalar, k) { return .None }
+                steps.push((dst, ReturnOp.Const { value: k }))
+            }
+            compiler.BirOp.Copy { dst, src } => steps.push((dst, ReturnOp.Copy { src }))
+            compiler.BirOp.LoadPlace { dst, place } if place.projections.len() == 0 => {
+                let index = for i in 0..f.params.len() {
+                    if f.params[i].slot == place.root { break i }
+                } else { return .None }
+                steps.push((dst, ReturnOp.Arg { index }))
+            }
+            compiler.BirOp.Binary { dst, op, lhs, rhs, .. } => {
+                if !(op is .IntAddChecked | .IntAddNoWrap | .IntMulChecked | .IntMulNoWrap
+                    | .IntDivNonZero | .IntRemNonZero | .BitAnd) { return .None }
+                steps.push((dst, ReturnOp.Binary { op, lhs, rhs }))
+            }
             _ => return .None
         }
     }
     let m = compiler.BirModule { types: types.clone(), ..compiler.empty_module() }
     let om = own_memo(m)
-    let cfg = try { build_bir_cfg_structural(m, f, mut om, false, false)? } catch { BirFault { .. } => return .None }
-    let .Some(hi) = vb_accum_rhs_max(types, f, cfg, value) else { return .None }
-    if hi >= unsigned_max(bits) { return .None }
-    .Some(Span.Unsigned { bits, lo: 0, hi })
+    try { let _ = build_bir_cfg_structural(m, f, mut om, false, false)? } catch { BirFault { .. } => return .None }
+    .Some(UnsignedReturn { bits, arity: f.params.len(), regs: f.reg_types.len(), steps, result: value })
+}
+
+/// Every intermediate must fit, even if its result is later masked or unused.
+/// A nonzero divisor needs a positive lower bound, including during replay.
+priv fn eval_return(s: UnsignedReturn, inputs: Vec<Span>) -> Option<Span> {
+    if inputs.len() != s.arity { return .None }
+    let bits = s.bits
+    let limit = unsigned_max(bits)
+    let values = Vec.filled(s.regs, Option<Span>.None)
+    for (dst, step) in s.steps {
+        let out = match step {
+            .Arg { index } => inputs[index]
+            .Const { value } => Span.Unsigned { bits, lo: value, hi: value }
+            .Copy { src } => { let .Some(v) = values[src.to_u64()] else { return .None }; v }
+            .Binary { op, lhs, rhs } => {
+                let .Some(Span.Unsigned { lo: a, hi: b, .. }) = values[lhs.to_u64()] else { return .None }
+                let .Some(Span.Unsigned { lo: c, hi: d, .. }) = values[rhs.to_u64()] else { return .None }
+                let (lo, hi) = match op {
+                    .IntAddChecked | .IntAddNoWrap if b <= limit - d => (a + c, b + d)
+                    .IntMulChecked | .IntMulNoWrap if d == 0 || b <= limit / d => (a * c, b * d)
+                    .IntDivNonZero if c > 0 => (a / d, b / c)
+                    .IntRemNonZero if c > 0 => (0u64, if b < d { b } else { d - 1 })
+                    .BitAnd => (0u64, if b < d { b } else { d })
+                    _ => return .None
+                }
+                Span.Unsigned { bits, lo, hi }
+            }
+        }
+        let Span.Unsigned { bits: width, lo, hi } = out else { return .None }
+        if width != bits || lo > hi || hi > limit { return .None }
+        values[dst.to_u64()] = .Some(out)
+    }
+    values[s.result.to_u64()]
+}
+
+priv fn call_span(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, env: BirEnv, args: Vec<compiler.BirCallArg>, s: UnsignedReturn) -> Option<Span> {
+    if args.len() != s.arity { return .None }
+    let inputs: Vec<Span> = []
+    for arg in args {
+        let compiler.BirCallArg.ByValue { reg, convention: .Read } = arg else { return .None }
+        let .Some(Span.Unsigned { bits, .. }) = vb_ty_span(types, f.reg_types[reg.to_u64()]) else { return .None }
+        if bits != s.bits { return .None }
+        let .Some(aff) = vb_reg(env, reg) else { return .None }
+        let .Some(span) = vb_aff_span_raw(env.facts.spans, aff) else { return .None }
+        inputs.push(span)
+    }
+    eval_return(s, inputs)
 }
 
 /// Revisit a closed caller after ordinary unit planning. Keep the original
 /// guards if either inference or replay lacks facts used by the first pass.
-pub fn infer_call_ranges(m: compiler.BirModule, mut f: compiler.BirFunction, move ranges: Map<u32, Span>) {
-    if ranges.len() == 0 { return () }
-    let om = own_memo(m)
-    let cfg = try { build_bir_cfg_structural(m, f, mut om, false, false)? } catch { BirFault { .. } => return () }
-    if !cfg.flags.has_infer_sites { return () }
-    cfg.call_ranges = move ranges
-    let upgraded = try { walk_bir_cfg(m.types, f, cfg, Mode.Infer)? } catch { ProofInvalid { .. } => return () }
-    let .Some(next) = move upgraded else { return () }
-    try { let _ = walk_bir_cfg(m.types, next, cfg, Mode.Check)? } catch { ProofInvalid { .. } => return () }
-    f = move next
+pub fn infer_call_ranges(m: compiler.BirModule, mut f: compiler.BirFunction, move ranges: Map<u32, UnsignedReturn>) {
+    if call_range_candidate(m, f, move ranges) is .Some(next) { f = move next }
 }
 
-priv fn attached_ranges(u: compiler.UnitInput, types: Vec<compiler.BirTypeNode>) -> Map<u32, Span> {
-    let ranges = Map.new<u32, Span>()
+priv fn call_range_candidate(m: compiler.BirModule, f: compiler.BirFunction, move ranges: Map<u32, UnsignedReturn>) -> Option<compiler.BirFunction> {
+    if ranges.len() == 0 { return .None }
+    let om = own_memo(m)
+    let cfg = try { build_bir_cfg_structural(m, f, mut om, false, false)? } catch { BirFault { .. } => return .None }
+    if !cfg.flags.has_infer_sites { return .None }
+    cfg.call_ranges = move ranges
+    let upgraded = try { walk_bir_cfg(m.types, f, cfg, Mode.Infer)? } catch { ProofInvalid { .. } => return .None }
+    let .Some(next) = move upgraded else { return .None }
+    try { let _ = walk_bir_cfg(m.types, next, cfg, Mode.Check)? } catch { ProofInvalid { .. } => return .None }
+    .Some(move next)
+}
+
+priv fn attached_ranges(u: compiler.UnitInput, types: Vec<compiler.BirTypeNode>) -> Map<u32, UnsignedReturn> {
+    let ranges = Map.new<u32, UnsignedReturn>()
     if u.services.len() != 0 || u.leaves.len() == 0 { return ranges }
     let seen = Set.new<u32>()
     let symbols = Set.new<str>()
     for leaf in u.leaves {
         let f = leaf.function
-        if !seen.insert(f.def) || !symbols.insert(leaf.sym.clone()) { return Map.new<u32, Span>() }
+        if !seen.insert(f.def) || !symbols.insert(leaf.sym.clone()) { return Map.new<u32, UnsignedReturn>() }
         if f.def == u.function.def || leaf.sym == u.self_sym.fn_sym.raw { continue }
         for c in u.callees {
             if c.def != f.def || c.return_type != f.return_type || c.fails is .Some { continue }
@@ -52,7 +137,7 @@ priv fn attached_ranges(u: compiler.UnitInput, types: Vec<compiler.BirTypeNode>)
             if for i in 0..c.params.len() {
                 if c.params[i].ty != f.params[i].ty || c.params[i].convention != f.params[i].convention { break true }
             } else { false } { continue }
-            if unsigned_return_span(types, f) is .Some(span) { ranges.insert(f.def, span) }
+            if unsigned_return(types, f) is .Some(span) { ranges.insert(f.def, span) }
         }
     }
     ranges
@@ -61,25 +146,29 @@ priv fn attached_ranges(u: compiler.UnitInput, types: Vec<compiler.BirTypeNode>)
 /// Same-shard definitions are emitted once, never as attached leaves. Collect
 /// their bounds before the emitter consumes the bodies in symbol order.
 pub struct ShardReturns {
-    priv by_symbol: Map<str, Span> = Map.new(),
+    priv by_symbol: Map<str, UnsignedReturn> = Map.new(),
 }
 
 pub fn empty_shard_returns() -> ShardReturns { ShardReturns {} }
 
 pub fn note_shard_return(mut shard: ShardReturns, sym: compiler.UnitSym, types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) {
-    if unsigned_return_span(types, f) is .Some(span) {
+    if unsigned_return(types, f) is .Some(span) {
         shard.by_symbol.insert(compiler.unit_sym_text(sym), span)
     }
 }
 
-priv fn add_shard_returns(shard: ShardReturns, u: compiler.UnitInput, types: Vec<compiler.BirTypeNode>, mut bounds: Map<u32, Span>) {
+priv fn add_shard_returns(shard: ShardReturns, u: compiler.UnitInput, types: Vec<compiler.BirTypeNode>, mut bounds: Map<u32, UnsignedReturn>) {
     if shard.by_symbol.len() == 0 || u.services.len() != 0 { return }
     for c in u.callees {
         if c.def == u.function.def || c.syms.fn_sym.raw == u.self_sym.fn_sym.raw || c.fails is .Some { continue }
         if bounds.contains(c.def) { continue }
-        let .Some(span) = shard.by_symbol.get_cloned(c.syms.fn_sym.raw) else { continue }
-        if span is Span.Unsigned { bits, .. } && vb_ty_span(types, c.return_type) is .Some(Span.Unsigned { bits: width, .. }) && bits == width {
-            bounds.insert(c.def, span)
-        }
+        let .Some(summary) = shard.by_symbol.get_cloned(c.syms.fn_sym.raw) else { continue }
+        if c.params.len() != summary.arity { continue }
+        let .Some(Span.Unsigned { bits, .. }) = vb_ty_span(types, c.return_type) else { continue }
+        if bits != summary.bits { continue }
+        if for p in c.params {
+            if p.ty != c.return_type || !(p.convention is .Read) { break true }
+        } else { false } { continue }
+        bounds.insert(c.def, summary)
     }
 }

@@ -504,7 +504,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
 
 /// Resolve direct calls in the selected closure, keeping each body's local type IDs.
 priv fn prof_call_ranges(prog: blood.query.ClosedBundle, lu: blood.link.LinkUnit, mut f: compiler.BirFunction) {
-    if f.needs.len() != 0 || f.wired.len() != 0 { return () }
+    // The leaf must be pure. The caller can use unrelated services.
     let targets = Set.new<u32>()
     for block in f.blocks {
         for inst in block.insts {
@@ -512,20 +512,21 @@ priv fn prof_call_ranges(prog: blood.query.ClosedBundle, lu: blood.link.LinkUnit
         }
     }
     if targets.len() == 0 { return () }
-    let ranges = Map.new<u32, blood.prove.Span>()
+    let ranges = Map.new<u32, blood.prove.UnsignedReturn>()
     let m = compiler.empty_module()
+    m.refs = blood.link.probe_refs(lu.unit)
     for i in 0..lu.refs.len() {
-        let .Some(h) = lu.refs[i] else { return () }
-        let .Some(row) = prog.unit_by_hash.lookup(h) else { return () }
-        let target = prog.units[row]
-        let blood.link.UnitId.Symbol { sym } = target.id else { return () }
-        m.refs.push(compiler.BirRef.Callee { sym })
         if i == f.def.to_u64() || !targets.contains(i.to_u32()) { continue }
+        let .Some(h) = lu.refs[i] else { continue }
+        let .Some(row) = prog.unit_by_hash.lookup(h) else { continue }
+        let target = prog.units[row]
+        let blood.link.UnitId.Symbol { sym } = target.id else { continue }
+        m.refs[i] = compiler.BirRef.Callee { sym }
         let body = try { blood.link.decode_unit_body(target.unit)? } catch {
             blood.Unsupported { .. } => continue
             std.Malformed { .. } => continue
         }
-        if blood.prove.unsigned_return_span(target.unit.unit.types, body) is .Some(span) {
+        if blood.prove.unsigned_return(target.unit.unit.types, body) is .Some(span) {
             ranges.insert(i.to_u32(), span)
         }
     }

@@ -73,7 +73,7 @@ pub struct BirCfg {
     priv read_clean_tys: Vec<u32> = [],
     priv slot_field_local: Vec<bool> = [],
     priv slot_elem_cand: Vec<ElemCand> = [],
-    priv call_ranges: Map<u32, Span> = Map.new(),
+    priv call_ranges: Map<u32, UnsignedReturn> = Map.new(),
 }
 
 /// Capability token: an owned `UnitInput` whose body and every attached leaf passed the full
@@ -265,7 +265,7 @@ priv fn vb_unit_cb_stubs(f: compiler.BirFunction, leaves: Vec<compiler.UnitLeaf>
     stubs
 }
 
-priv fn check_direct_body(mut m: compiler.BirModule, f: compiler.BirFunction, mut om: OwnMemo, mut baked_consts: VbBakedConsts, mut cb_stubs: Vec<compiler.BirFunctionEntry>, mut seen_cbs: Vec<VbSeenCb>, move bounds: Map<u32, Span>) fails { BirFault } {
+priv fn check_direct_body(mut m: compiler.BirModule, f: compiler.BirFunction, mut om: OwnMemo, mut baked_consts: VbBakedConsts, mut cb_stubs: Vec<compiler.BirFunctionEntry>, mut seen_cbs: Vec<VbSeenCb>, move bounds: Map<u32, UnsignedReturn>) fails { BirFault } {
     // Expose call and callback headers only during structural checking so `verify_bir_own_cfg`
     // keeps `m.functions.len() == 0` (single-unit mode for `own_cd_module_ok`).
     let has_stubs = cb_stubs.len() > 0u64
@@ -300,7 +300,7 @@ pub fn check_direct_bodies(mut m: compiler.BirModule, f: compiler.BirFunction, l
     check_direct_bodies_with(mut m, f, leaves, callees, consts, Map.new())?
 }
 
-priv fn check_direct_bodies_with(mut m: compiler.BirModule, f: compiler.BirFunction, leaves: Vec<compiler.UnitLeaf>, callees: Vec<compiler.UnitCallee>, consts: Vec<compiler.UnitConstRef>, move bounds: Map<u32, Span>) fails { BirFault } {
+priv fn check_direct_bodies_with(mut m: compiler.BirModule, f: compiler.BirFunction, leaves: Vec<compiler.UnitLeaf>, callees: Vec<compiler.UnitCallee>, consts: Vec<compiler.UnitConstRef>, move bounds: Map<u32, UnsignedReturn>) fails { BirFault } {
     compiler.populate_unit_const_scalars(mut m, consts)
     vb_module_types_ok(m, true)?
     let cb_stubs = vb_unit_cb_stubs(f, leaves, callees, m.types.len())?
@@ -346,11 +346,26 @@ pub fn verify_direct_unit(move uin: compiler.UnitInput, shard: ShardReturns = em
     for i: u64 in 0..ne { std.mem.swap(mut m.enums[i].variants, mut variants[i]) }
     let bounds = attached_ranges(uin, m.types)
     add_shard_returns(shard, uin, m.types, mut bounds)
-    if bounds.len() > 0 {
+    let has_bounds = bounds.len() > 0
+    let original = Option<compiler.BirFunction>.None
+    if has_bounds {
         vb_module_types_ok(m, true)?
-        infer_call_ranges(m, mut uin.function, bounds.clone())
+        if call_range_candidate(m, uin.function, bounds.clone()) is .Some(next) {
+            original = .Some(std.mem.replace<compiler.BirFunction>(mut uin.function, move next))
+        }
     }
-    check_direct_bodies_with(mut m, uin.function, uin.leaves, uin.callees, uin.consts, move bounds)?
+    // Concrete replay also uses baked constants and local element facts.
+    // If it cannot reproduce a caller proof, discard all speculative edits
+    // and require the original unit to pass the full ordinary verifier.
+    try {
+        check_direct_bodies_with(mut m, uin.function, uin.leaves, uin.callees, uin.consts, move bounds)?
+    } catch {
+        fault => {
+            if !has_bounds || fault.leaf is .Some || !(fault.kind is VerifyKind.Proof) { fail fault }
+            if move original is .Some(old) { uin.function = move old }
+            check_direct_bodies(mut m, uin.function, uin.leaves, uin.callees, uin.consts)?
+        }
+    }
     std.mem.swap(mut uin.types, mut m.types)
     for i: u64 in 0..ns { std.mem.swap(mut uin.structs[i].fields, mut m.structs[i].fields); std.mem.swap(mut uin.structs[i].field_ranges, mut m.structs[i].field_ranges) }
     for i: u64 in 0..ne { std.mem.swap(mut uin.enums[i].variants, mut m.enums[i].variants) }
